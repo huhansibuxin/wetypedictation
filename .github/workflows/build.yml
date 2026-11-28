@@ -1,13 +1,51 @@
 name: Build WeTypeDictation
+
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+
 jobs:
   build:
     runs-on: macos-14
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-      - name: Sanity echo
-        run: echo "HELLO from CI; files:" && ls -la && echo DONE
+
+      - name: Install toolchain deps
+        run: brew install dpkg ldid
+
+      - name: Clone Theos
+        run: git clone --recursive https://github.com/theos/theos.git ~/theos
+
+      - name: Sign helper binary with entitlements
+        run: |
+          set -e
+          HELPER="$GITHUB_WORKSPACE/layout/Library/Application Support/WetypeDictation/petdfy-voice"
+          ENT="$GITHUB_WORKSPACE/layout/Library/Application Support/WetypeDictation/petdfy-voice.entitlements"
+          chmod 755 "$HELPER"
+          # ad-hoc 签名 + 私有 entitlement (platform-application / no-sandbox), 与原始 deb 一致
+          ldid -S"$ENT" "$HELPER"
+          echo "=== signed helper ==="
+          ldid -e "$HELPER" | head -40
+          file "$HELPER"
+
+      - name: Build tweak (Theos, rootless)
+        run: |
+          export THEOS=~/theos
+          make clean
+          make package FINALPACKAGE=1
+
+      - name: List package contents
+        run: |
+          echo "=== deb contents ==="
+          for d in packages/*.deb; do
+            echo "-- $d --"
+            dpkg -c "$d" | grep -iE 'petdfy-voice|wetypedictation' || true
+          done
+
+      - name: Upload .deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: wetypedictation-deb
+          path: packages/*.deb
