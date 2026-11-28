@@ -47,7 +47,9 @@ jobs:
           HELPER="$GITHUB_WORKSPACE/layout/Library/Application Support/WetypeDictation/petdfy-voice"
           ENT="$GITHUB_WORKSPACE/layout/Library/Application Support/WetypeDictation/petdfy-voice.entitlements"
           chmod 755 "$HELPER"
-          # ad-hoc 签名 + 私有 entitlement (platform-application / no-sandbox), 与原始 deb 一致
+          # ad-hoc 签名, 去掉 platform-application/no-sandbox 等受限 entitlement:
+          # 本 tweak 注入普通沙盒 App, 内核禁止沙盒进程 exec 平台二进制(EPERM)。
+          # 只保留 get-task-allow, helper 变普通二进制, 网络权限继承宿主 App。
           ldid -S"$ENT" "$HELPER"
           echo "=== signed helper ==="
           ldid -e "$HELPER" | head -40

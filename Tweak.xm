@@ -113,113 +113,107 @@ static void WTLog(NSString *fmt, ...) {
     NSLog(@"[WeTypeDictation] %@", msg);
 }
 
-// ---------- helper 路径解析 (依次尝试, 全部带 errno 诊断) ----------
-// 沙盒 App 进程对 jbroot 物理路径 access 可能被拒, 最终兜底是把 helper
-// 复制进 App 自己的 Documents 再 spawn (沙盒内路径一定可 access/exec)。
-static NSString *ResolveHelperPath(void) {
-    NSString *rel = @"Library/Application Support/WetypeDictation/petdfy-voice";
+// ---------- helper 候选路径 ----------
+// 关键教训: 沙盒 App 里 access(path, X_OK) 对 jbroot/外部路径恒 EPERM/ENOENT,
+// 不能拿它当判据(上一版就是这个误判导致三次全放弃)。改为直接 posix_spawn
+// 实测, 用内核真实返回值判定。helper 已重签去掉 platform-application,
+// 普通 ad-hoc 二进制在沙盒内可被 exec。
+static NSArray <NSString *> *HelperCandidates(void) {
+    NSMutableArray *c = [NSMutableArray array];
 
-    // 候选 1: 逻辑路径 (roothide syscall hook 在注入进程内会重定向)
-    NSString *logical = [@"/" stringByAppendingPathComponent:rel];
-    if (access([logical UTF8String], X_OK) == 0) {
-        WTLog(@"helper 命中[1/3] 逻辑路径: %@", logical);
-        return logical;
-    }
-    WTLog(@"helper [1/3]逻辑路径不可执行 errno=%d (%s)", errno, strerror(errno));
-
-    // 候选 2: jbroot 物理路径 (roothide 隐根真实位置)
+    // 候选 1: jbroot 物理路径 (roothide 隐根真实位置, deb 安装点)
     NSString *phys = [NSString stringWithUTF8String:jbroot("/Library/Application Support/WetypeDictation/petdfy-voice") ?: ""];
-    if (phys.length && access([phys UTF8String], X_OK) == 0) {
-        WTLog(@"helper 命中[2/3] jbroot 物理路径: %@", phys);
-        return phys;
-    }
-    WTLog(@"helper [2/3]jbroot 路径不可执行 errno=%d (%s) phys=%@", errno, strerror(errno), phys);
+    if (phys.length) [c addObject:phys];
 
-    // 候选 3: 复制进 App 沙盒 Documents 再执行
+    // 候选 2: 逻辑路径 (若 roothide syscall hook 在注入进程内重定向)
+    [c addObject:@"/Library/Application Support/WetypeDictation/petdfy-voice"];
+
+    // 候选 3: 复制进 App 沙盒 Documents (物理路径若被沙盒拦, 这里一定可 access)
     @try {
         NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/wetypedictation"];
         NSString *dst = [dir stringByAppendingPathComponent:@"petdfy-voice"];
-        if (access([dst UTF8String], X_OK) == 0) {
-            WTLog(@"helper 命中[3/3] 沙盒内副本: %@", dst);
-            return dst;
-        }
         NSFileManager *fm = [NSFileManager defaultManager];
         [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-        NSString *src = phys.length ? phys : logical;
+        NSString *src = phys.length ? phys : @"/Library/Application Support/WetypeDictation/petdfy-voice";
         NSError *e = nil;
-        if ([fm fileExistsAtPath:dst]) [fm removeItemAtPath:dst error:nil];
-        if ([fm copyItemAtPath:src toPath:dst error:&e]) {
-            chmod([dst UTF8String], 0755);
-            if (access([dst UTF8String], X_OK) == 0) {
-                WTLog(@"helper 复制成功[3/3] 沙盒内副本: %@ (%llu bytes)", dst,
-                      (unsigned long long)[[fm attributesOfItemAtPath:dst error:nil] fileSize]);
-                return dst;
+        // 源存在才复制; 用 NSData 读进来再写, 避免 preserve 属性导致签名/权限问题
+        NSData *bin = [NSData dataWithContentsOfFile:src];
+        if (bin.length > 0) {
+            if ([fm fileExistsAtPath:dst]) [fm removeItemAtPath:dst error:nil];
+            if ([bin writeToFile:dst atomically:YES]) {
+                chmod([dst UTF8String], 0755);
+                WTLog(@"helper 沙盒副本已就绪: %@ (%lu bytes, mode=%o)", dst,
+                      (unsigned long)bin.length,
+                      [[fm attributesOfItemAtPath:dst error:nil][NSFilePosixPermissions] unsignedIntValue]);
+                [c addObject:dst];
+            } else {
+                WTLog(@"helper 写入沙盒副本失败: %@", e.localizedDescription);
             }
-            WTLog(@"helper 沙盒副本复制后仍不可执行 errno=%d", errno);
         } else {
-            WTLog(@"helper 复制到沙盒失败: %@ (src=%@)", e.localizedDescription, src);
+            WTLog(@"helper 源不可读, 跳过沙盒副本 (src=%@)", src);
         }
     } @catch (id ex) {
         WTLog(@"helper 沙盒复制异常: %@", ex);
     }
-    return nil;
+    return c;
 }
 
-// ---------- spawn helper + socketpair ----------
+// ---------- spawn helper + socketpair (逐候选实测) ----------
 static BOOL SpawnHelper(void) {
     if (gChildPid > 0) return YES;
 
-    NSString *helper = ResolveHelperPath();
-    if (!helper) {
-        WTLog(@"helper 不存在或无执行权限 (检查 deb 是否正确安装)");
-        return NO;
+    NSArray *cands = HelperCandidates();
+    WTLog(@"helper 候选 %lu 个, 逐个 posix_spawn 实测", (unsigned long)cands.count);
+
+    for (NSString *helper in cands) {
+        int fds[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
+            WTLog(@"socketpair 失败: %s", strerror(errno));
+            return NO;
+        }
+        int childFd = fds[1];
+
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, childFd, STDIN_FILENO);
+        posix_spawn_file_actions_adddup2(&actions, childFd, STDOUT_FILENO);
+        posix_spawn_file_actions_addclose(&actions, childFd);
+
+        // 与原始 PetDFY 一致: argv 传 model/traditional, 同时后续也发 type=1 命令帧(双保险)
+        const char *argv[] = { [helper UTF8String], "model", "iPhone", "traditional", "0", NULL };
+        pid_t pid = -1;
+        int rc = posix_spawn(&pid, [helper UTF8String], &actions, NULL, (char *const *)argv, environ);
+        posix_spawn_file_actions_destroy(&actions);
+
+        if (rc != 0) {
+            WTLog(@"posix_spawn 失败 rc=%d (%s) path=%@", rc, strerror(rc), helper);
+            close(fds[0]); close(childFd);
+            continue;   // 试下一个候选
+        }
+
+        gWriteFd = fds[0];
+        gChildPid = pid;
+        close(childFd);
+
+        // 父进程从 fds[0] 同时读写 (全双工); 用 NSFileHandle 读回包
+        gReadHandle = [[NSFileHandle alloc] initWithFileDescriptor:fds[0] closeOnDealloc:NO];
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:NSFileHandleDataAvailableNotification
+                        object:gReadHandle queue:nil
+                    usingBlock:^(NSNotification *note){
+                        NSData *d = [gReadHandle availableData];
+                        if (d.length == 0) { WTLog(@"helper 关闭了连接 (EOF)"); return; }
+                        HandleInboundData(d);
+                        [gReadHandle waitForDataInBackgroundAndNotify];
+                    }];
+        [gReadHandle waitForDataInBackgroundAndNotify];
+
+        WTLog(@"helper 启动成功 pid=%d path=%@", pid, helper);
+        return YES;
     }
 
-    int fds[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
-        WTLog(@"socketpair 失败: %s", strerror(errno));
-        return NO;
-    }
-    // fds[0] 父写, fds[1] 交给子进程做 stdin/stdout
-    gWriteFd = fds[0];
-    int childFd = fds[1];
-
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_adddup2(&actions, childFd, STDIN_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, childFd, STDOUT_FILENO);
-    posix_spawn_file_actions_addclose(&actions, childFd);
-
-    const char *argv[] = { [helper UTF8String], "model", "iPhone", "traditional", "0", NULL };
-    pid_t pid = -1;
-    int rc = posix_spawn(&pid, [helper UTF8String], &actions, NULL, (char *const *)argv, environ);
-    posix_spawn_file_actions_destroy(&actions);
-
-    if (rc != 0) {
-        WTLog(@"posix_spawn 失败: %d (%s) — App 沙盒可能阻止执行外部二进制", rc, strerror(rc));
-        close(fds[0]); close(childFd);
-        gWriteFd = -1;
-        return NO;
-    }
-
-    gChildPid = pid;
-    close(childFd);
-
-    // 父进程从 fds[0] 同时读写 (全双工); 用 NSFileHandle 读回包
-    gReadHandle = [[NSFileHandle alloc] initWithFileDescriptor:fds[0] closeOnDealloc:NO];
-    [[NSNotificationCenter defaultCenter]
-        addObserverForName:NSFileHandleDataAvailableNotification
-                    object:gReadHandle queue:nil
-                usingBlock:^(NSNotification *note){
-                    NSData *d = [gReadHandle availableData];
-                    if (d.length == 0) { WTLog(@"helper 关闭了连接 (EOF)"); return; }
-                    HandleInboundData(d);
-                    [gReadHandle waitForDataInBackgroundAndNotify];
-                }];
-    [gReadHandle waitForDataInBackgroundAndNotify];
-
-    WTLog(@"helper 启动成功 pid=%d (argv: model=iPhone traditional=0)", pid);
-    return YES;
+    WTLog(@"所有 helper 候选均 spawn 失败 (内核拒绝 exec)");
+    return NO;
 }
 
 static void KillHelper(void) {
