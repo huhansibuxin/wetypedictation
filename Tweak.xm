@@ -88,21 +88,25 @@ static void WTLog(NSString *fmt, ...) {
     va_end(ap);
     NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate date], msg];
 
-    // 1) 全局路径 (roothide jbroot 映射后的 /var/mobile)
-    NSString *globalLog = WTGlobalLogPath();
-    NSFileHandle *gfh = [NSFileHandle fileHandleForWritingAtPath:globalLog];
-    if (gfh) { [gfh seekToEndOfFile]; [gfh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; }
-    else     { [line writeToFile:globalLog atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
-    // 2) App 沙盒 Documents 兜底 (沙盒 App 写不了 /var/mobile 时)
+    NSData *lineData = [line dataUsingEncoding:NSUTF8StringEncoding];
+    // 1) 首选: 目标 App 自己的沙盒 Documents (沙盒进程唯一确定可写的位置, 见铁律 0-G)
+    BOOL wrote = NO;
     @try {
         NSString *home = NSHomeDirectory();
         if (home.length) {
             NSString *p = [home stringByAppendingPathComponent:@"Documents/wetypedictation.log"];
             NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:p];
-            if (fh) { [fh seekToEndOfFile]; [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; }
-            else    { [line writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
+            if (fh) { [fh seekToEndOfFile]; [fh writeData:lineData]; wrote = YES; }
+            else if ([line writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil]) { wrote = YES; }
         }
     } @catch (id e) {}
+    // 2) 兜底: roothide jbroot 映射后的 /var/mobile (SpringBoard 等非沙盒进程可写)
+    if (!wrote) {
+        NSString *globalLog = WTGlobalLogPath();
+        NSFileHandle *gfh = [NSFileHandle fileHandleForWritingAtPath:globalLog];
+        if (gfh) { [gfh seekToEndOfFile]; [gfh writeData:lineData]; }
+        else     { [line writeToFile:globalLog atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
+    }
     NSLog(@"[WeTypeDictation] %@", msg);
 }
 

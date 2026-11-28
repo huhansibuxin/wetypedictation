@@ -1,5 +1,20 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
-<dict/>
+<dict>
+	<key>Filter</key>
+	<dict>
+		<!-- 所有 UIKit App 进程: 点系统听写键时 UIDictationController 在 App 进程内 -->
+		<key>Classes</key>
+		<array>
+			<string>UIApplication</string>
+			<string>UIResponder</string>
+		</array>
+		<!-- iOS16 SpringBoard 也带一份, 覆盖系统键盘场景 -->
+		<key>Bundles</key>
+		<array>
+			<string>com.apple.springboard</string>
+		</array>
+	</dict>
+</dict>
 </plist>
