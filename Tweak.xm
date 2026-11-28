@@ -31,6 +31,8 @@
 #include <string.h>
 #include <stdarg.h>
 #include <arpa/inet.h>
+// roothide 隐根: /Library/... 只是逻辑路径, 必须用 jbroot() 换成真实路径
+#import <roothide.h>
 
 extern char **environ;
 
@@ -39,12 +41,19 @@ extern char **environ;
 #endif
 
 // ---------- 配置 ----------
-static NSString *const kHelperRel  = @"Library/Application Support/WetypeDictation/petdfy-voice";
-static NSString *const kJBRoot     = @"/var/jb";
 static const double  kAutoStopSeconds = 60.0;   // 安全自动停止, 防止卡在录音
 
 // 全局日志: 写进目标进程自有目录优先, 兜底 /var/mobile, 再兜底 App Documents
-static NSString *const kGlobalLog  = @"/var/mobile/wetypedictation.log";
+// roothide 下 /var/mobile 也需经 jbroot() 映射到可见路径
+static NSString *WTGlobalLogPath(void) {
+    static NSString *p = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *real = jbroot("/var/mobile/wetypedictation.log");
+        p = real ? [NSString stringWithUTF8String:real] : @"/var/mobile/wetypedictation.log";
+    });
+    return p;
+}
 
 // ---------- 状态 ----------
 static BOOL        gRecording    = NO;
@@ -79,10 +88,11 @@ static void WTLog(NSString *fmt, ...) {
     va_end(ap);
     NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate date], msg];
 
-    // 1) 全局路径 (rootless 视角 /var/mobile 可直接写)
-    NSFileHandle *gfh = [NSFileHandle fileHandleForWritingAtPath:kGlobalLog];
+    // 1) 全局路径 (roothide jbroot 映射后的 /var/mobile)
+    NSString *globalLog = WTGlobalLogPath();
+    NSFileHandle *gfh = [NSFileHandle fileHandleForWritingAtPath:globalLog];
     if (gfh) { [gfh seekToEndOfFile]; [gfh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; }
-    else     { [line writeToFile:kGlobalLog atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
+    else     { [line writeToFile:globalLog atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
     // 2) App 沙盒 Documents 兜底 (沙盒 App 写不了 /var/mobile 时)
     @try {
         NSString *home = NSHomeDirectory();
@@ -96,14 +106,11 @@ static void WTLog(NSString *fmt, ...) {
     NSLog(@"[WeTypeDictation] %@", msg);
 }
 
-// ---------- helper 路径解析 (兼容 rootless /var/jb 与 roothide 真实 jbroot) ----------
+// ---------- helper 路径解析 (roothide 隐根: jbroot 映射到真实路径) ----------
 static NSString *ResolveHelperPath(void) {
-    NSArray *cands = @[
-        @"/var/jb/Library/Application Support/WetypeDictation/petdfy-voice",
-        @"/Library/Application Support/WetypeDictation/petdfy-voice",
-    ];
-    for (NSString *p in cands) {
-        if (access([p UTF8String], X_OK) == 0) return p;
+    const char *real = jbroot("/Library/Application Support/WetypeDictation/petdfy-voice");
+    if (real && access(real, X_OK) == 0) {
+        return [NSString stringWithUTF8String:real];
     }
     return nil;
 }

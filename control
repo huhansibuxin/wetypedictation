@@ -1,6 +1,6 @@
 Package: com.huhansibuxin.wetypedictation
 Name: WeTypeDictation
-Version: 0.1.0
+Version: 0.1.1
 Architecture: iphoneos-arm64e
 Description: 劫持系统听写键, 用微信输入法私有云 ASR (WeType) 识别语音并回填到当前输入框。复用大肥鱼 petdfy-voice 自包含内核 (OpenSSL+Opus+wetype.weixin.qq.com), tweak 侧负责 spawn helper + 5字节帧协议收发 + AVAudioEngine 采 PCM。全局注入, 任意 App 点键盘麦克风即生效。
 Maintainer: huhansibuxin

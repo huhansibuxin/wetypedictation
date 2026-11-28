@@ -1,9 +1,17 @@
-name: Build WeTypeDictation
+name: Build WeTypeDictation (roothide)
 
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 防止僵尸 run 占住队列导致新 run 1 秒被取消
+concurrency:
+  group: build-${{ github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -13,10 +21,25 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install toolchain deps
-        run: brew install dpkg ldid
+        run: |
+          export HOMEBREW_NO_REQUIRE_TAP_TRUST=1
+          brew install dpkg ldid
 
-      - name: Clone Theos
-        run: git clone --recursive https://github.com/theos/theos.git ~/theos
+      # roothide 隐根必须用 roothide 官方 fork 的 theos, 上游 theos 不认 roothide scheme
+      - name: Setup Theos (roothide)
+        run: |
+          git clone --recurse-submodules https://github.com/roothide/theos.git ${{ runner.temp }}/theos
+          find ${{ runner.temp }}/theos/bin -name "*.pl" -exec sed -i '' '1s|#!/usr/bin/perl|#!/usr/bin/env perl|' {} \;
+          echo "THEOS=${{ runner.temp }}/theos" >> $GITHUB_ENV
+          echo "THEOS_PACKAGE_SCHEME=roothide" >> $GITHUB_ENV
+
+      - name: Install SDK
+        run: |
+          cd ${{ runner.temp }}/theos/sdks
+          curl -sLO https://github.com/theos/sdks/archive/refs/heads/master.zip
+          unzip -q master.zip
+          mv sdks-master/iPhoneOS16.5.sdk .
+          rm -rf sdks-master master.zip
 
       - name: Sign helper binary with entitlements
         run: |
@@ -30,9 +53,9 @@ jobs:
           ldid -e "$HELPER" | head -40
           file "$HELPER"
 
-      - name: Build tweak (Theos, rootless)
+      - name: Build tweak (Theos, roothide)
         run: |
-          export THEOS=~/theos
+          echo "THEOS=$THEOS  SCHEME=$THEOS_PACKAGE_SCHEME"
           make clean
           make package FINALPACKAGE=1
 
@@ -47,5 +70,5 @@ jobs:
       - name: Upload .deb
         uses: actions/upload-artifact@v4
         with:
-          name: wetypedictation-deb
+          name: wetypedictation-roothide-deb
           path: packages/*.deb
