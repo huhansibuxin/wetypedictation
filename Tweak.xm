@@ -31,6 +31,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include <arpa/inet.h>
+#include <sys/stat.h>
 // roothide 隐根: /Library/... 只是逻辑路径, 必须用 jbroot() 换成真实路径
 #import <roothide.h>
 
@@ -68,6 +69,8 @@ static int         gReadFd      = -1;   // helper -> 我们 (socketpair[1] 在�
 static NSFileHandle *gReadHandle = nil;
 static BOOL        gHelperReady = NO;
 static NSMutableString *gPartial = nil;
+// 一次听写流程只接管一次: UIKit 会连发 setupForDictationStart + startDictationWithContinuation:
+static BOOL        gStartClaimed = NO;
 
 // ---------- 前向声明 ----------
 static void WTLog(NSString *fmt, ...);
@@ -110,11 +113,54 @@ static void WTLog(NSString *fmt, ...) {
     NSLog(@"[WeTypeDictation] %@", msg);
 }
 
-// ---------- helper 路径解析 (roothide 隐根: jbroot 映射到真实路径) ----------
+// ---------- helper 路径解析 (依次尝试, 全部带 errno 诊断) ----------
+// 沙盒 App 进程对 jbroot 物理路径 access 可能被拒, 最终兜底是把 helper
+// 复制进 App 自己的 Documents 再 spawn (沙盒内路径一定可 access/exec)。
 static NSString *ResolveHelperPath(void) {
-    const char *real = jbroot("/Library/Application Support/WetypeDictation/petdfy-voice");
-    if (real && access(real, X_OK) == 0) {
-        return [NSString stringWithUTF8String:real];
+    NSString *rel = @"Library/Application Support/WetypeDictation/petdfy-voice";
+
+    // 候选 1: 逻辑路径 (roothide syscall hook 在注入进程内会重定向)
+    NSString *logical = [@"/" stringByAppendingPathComponent:rel];
+    if (access([logical UTF8String], X_OK) == 0) {
+        WTLog(@"helper 命中[1/3] 逻辑路径: %@", logical);
+        return logical;
+    }
+    WTLog(@"helper [1/3]逻辑路径不可执行 errno=%d (%s)", errno, strerror(errno));
+
+    // 候选 2: jbroot 物理路径 (roothide 隐根真实位置)
+    NSString *phys = [NSString stringWithUTF8String:jbroot("/Library/Application Support/WetypeDictation/petdfy-voice") ?: ""];
+    if (phys.length && access([phys UTF8String], X_OK) == 0) {
+        WTLog(@"helper 命中[2/3] jbroot 物理路径: %@", phys);
+        return phys;
+    }
+    WTLog(@"helper [2/3]jbroot 路径不可执行 errno=%d (%s) phys=%@", errno, strerror(errno), phys);
+
+    // 候选 3: 复制进 App 沙盒 Documents 再执行
+    @try {
+        NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/wetypedictation"];
+        NSString *dst = [dir stringByAppendingPathComponent:@"petdfy-voice"];
+        if (access([dst UTF8String], X_OK) == 0) {
+            WTLog(@"helper 命中[3/3] 沙盒内副本: %@", dst);
+            return dst;
+        }
+        NSFileManager *fm = [NSFileManager defaultManager];
+        [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *src = phys.length ? phys : logical;
+        NSError *e = nil;
+        if ([fm fileExistsAtPath:dst]) [fm removeItemAtPath:dst error:nil];
+        if ([fm copyItemAtPath:src toPath:dst error:&e]) {
+            chmod([dst UTF8String], 0755);
+            if (access([dst UTF8String], X_OK) == 0) {
+                WTLog(@"helper 复制成功[3/3] 沙盒内副本: %@ (%llu bytes)", dst,
+                      (unsigned long long)[[fm attributesOfItemAtPath:dst error:nil] fileSize]);
+                return dst;
+            }
+            WTLog(@"helper 沙盒副本复制后仍不可执行 errno=%d", errno);
+        } else {
+            WTLog(@"helper 复制到沙盒失败: %@ (src=%@)", e.localizedDescription, src);
+        }
+    } @catch (id ex) {
+        WTLog(@"helper 沙盒复制异常: %@", ex);
     }
     return nil;
 }
@@ -440,27 +486,39 @@ static void StopRecordingAndTranscribe(BOOL transcribe) {
 }
 
 // ---------- Hook ----------
+// 一次听写只认第一个 start 回调: UIKit 常连发 setupForDictationStart +
+// startDictationWithContinuation:, 若两个都 %orig 会让系统听写被启动两次,
+// 状态机错乱 → 二次点击听写时崩溃。第二个回调直接吞掉, 不再 %orig。
+static BOOL ClaimStart(NSString *from) {
+    if (gStartClaimed) { WTLog(@"忽略重复 start: %@", from); return YES; }
+    gStartClaimed = YES;
+    return TakeoverStart(from);
+}
+
 %hook UIDictationController
 
 - (void)setupForDictationStart {
-    if (!TakeoverStart(@"setupForDictationStart")) %orig;
+    if (!ClaimStart(@"setupForDictationStart")) %orig;
 }
 - (void)startDictation {
-    if (!TakeoverStart(@"startDictation")) %orig;
+    if (!ClaimStart(@"startDictation")) %orig;
 }
 - (void)startDictation:(id)arg {
-    if (!TakeoverStart(@"startDictation:")) %orig;
+    if (!ClaimStart(@"startDictation:")) %orig;
 }
 - (void)startDictationWithContinuation:(id)arg {
-    if (!TakeoverStart(@"startDictationWithContinuation:")) %orig;
+    if (!ClaimStart(@"startDictationWithContinuation:")) %orig;
 }
 - (void)stopDictation {
+    gStartClaimed = NO;
     if (!TakeoverStop(@"stopDictation", YES)) %orig;
 }
 - (void)stopDictation:(id)arg {
+    gStartClaimed = NO;
     if (!TakeoverStop(@"stopDictation:", YES)) %orig;
 }
 - (void)cancelDictation {
+    gStartClaimed = NO;
     if (!TakeoverStop(@"cancelDictation", NO)) %orig;
 }
 
