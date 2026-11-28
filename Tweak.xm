@@ -152,7 +152,7 @@ static BOOL SpawnHelper(void) {
     gReadHandle = [[NSFileHandle alloc] initWithFileDescriptor:fds[0] closeOnDealloc:NO];
     [[NSNotificationCenter defaultCenter]
         addObserverForName:NSFileHandleDataAvailableNotification
-                    object:gReadHandle queue:gWorkerQueue
+                    object:gReadHandle queue:nil
                 usingBlock:^(NSNotification *note){
                     NSData *d = [gReadHandle availableData];
                     if (d.length == 0) { WTLog(@"helper 关闭了连接 (EOF)"); return; }
@@ -190,7 +190,7 @@ static void SendFrame(uint8_t type, NSData *payload) {
     [frame appendBytes:&type length:1];
     if (payload) [frame appendData:payload];
 
-    const uint8_t *p = frame.bytes;
+    const uint8_t *p = (const uint8_t *)frame.bytes;
     NSUInteger left = frame.length;
     while (left > 0) {
         ssize_t n = write(gWriteFd, p, left);
@@ -247,7 +247,7 @@ static void HandleInboundData(NSData *chunk) {
     if (!gInboundBuf) gInboundBuf = [NSMutableData data];
     [gInboundBuf appendData:chunk];
 
-    const uint8_t *p = gInboundBuf.bytes;
+    const uint8_t *p = (const uint8_t *)gInboundBuf.bytes;
     NSUInteger len = gInboundBuf.length;
     NSUInteger off = 0;
     while (off + 5 <= len) {
@@ -410,7 +410,7 @@ static void StopRecordingAndTranscribe(BOOL transcribe) {
 
     // 分片喂入 (每片 4000 字节, 避免单次 write 过大)
     const NSUInteger CHUNK = 4000;
-    const uint8_t *bytes = pcm.bytes;
+    const uint8_t *bytes = (const uint8_t *)pcm.bytes;
     NSUInteger off = 0;
     while (off < pcm.length) {
         NSUInteger n = MIN(CHUNK, pcm.length - off);
